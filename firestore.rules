@@ -1,0 +1,49 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userDoc() { return getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function role(roleName) { return signedIn() && userDoc().role == roleName; }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.role in ['learner', 'teacher', 'alumni']
+        && request.resource.data.email == request.auth.token.email
+        && ((request.resource.data.role == 'alumni')
+          || request.resource.data.email.matches('.*@[xX][iI][mM][eE][.]org'));
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role;
+    }
+
+    match /teacherProfiles/{uid} {
+      allow read: if signedIn();
+      allow write: if role('teacher') && request.auth.uid == uid;
+    }
+    match /alumniProfiles/{uid} {
+      allow read: if signedIn();
+      allow write: if role('alumni') && request.auth.uid == uid;
+    }
+    match /classes/{classId} {
+      allow read: if signedIn();
+      allow create: if role('alumni') && request.resource.data.alumniId == request.auth.uid;
+      allow update, delete: if role('alumni') && resource.data.alumniId == request.auth.uid;
+    }
+    match /bookings/{bookingId} {
+      allow read: if signedIn()
+        && (resource.data.learnerId == request.auth.uid || resource.data.teacherId == request.auth.uid);
+      allow create: if role('learner') && request.resource.data.learnerId == request.auth.uid;
+      allow update: if signedIn()
+        && (resource.data.learnerId == request.auth.uid || resource.data.teacherId == request.auth.uid);
+    }
+    match /enrollments/{enrollmentId} {
+      allow read: if signedIn()
+        && (resource.data.learnerId == request.auth.uid || resource.data.alumniId == request.auth.uid);
+      allow create: if role('learner') && request.resource.data.learnerId == request.auth.uid;
+      allow update: if signedIn()
+        && (resource.data.learnerId == request.auth.uid || resource.data.alumniId == request.auth.uid);
+    }
+  }
+}
