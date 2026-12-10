@@ -1,9 +1,9 @@
 import {
-  collection, doc, getDocs, query, runTransaction, serverTimestamp, where,
+  collection, doc, runTransaction, serverTimestamp,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase/config';
 import {
-  isActiveBookingStatus, isValidDate, normalizeAvailability, normalizeTime, slotReservationId,
+  isValidDate, normalizeAvailability, normalizeTime, slotReservationId,
 } from '../utils/availability';
 
 export async function createBooking({ learner, teacherId, skill, date, time, message, fee }) {
@@ -36,20 +36,6 @@ export async function createBooking({ learner, teacherId, skill, date, time, mes
     'reservations',
     slotReservationId(date, selectedTime),
   );
-  const existingBookings = await getDocs(query(
-    collection(db, 'bookings'),
-    where('teacherId', '==', teacherId),
-  ));
-
-  if (existingBookings.docs.some((snapshot) => {
-    const booking = snapshot.data();
-    return isActiveBookingStatus(booking.status)
-      && booking.date === date
-      && normalizeTime(booking.time) === selectedTime;
-  })) {
-    throw new Error('That teacher time slot has already been booked. Choose another available time.');
-  }
-
   await runTransaction(db, async (transaction) => {
     const [teacherSnapshot, teacherUserSnapshot, learnerUserSnapshot, reservationSnapshot] = await Promise.all([
       transaction.get(teacherRef),

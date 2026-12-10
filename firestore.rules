@@ -49,7 +49,26 @@ service cloud.firestore {
     match /classes/{classId} {
       allow read: if signedIn();
       allow create: if role('alumni') && request.resource.data.alumniId == request.auth.uid;
-      allow update, delete: if role('alumni') && resource.data.alumniId == request.auth.uid;
+      function isEnrollmentCountUpdate() {
+        let currentCount = resource.data.keys().hasAny(['enrolledCount'])
+          ? resource.data.enrolledCount
+          : 0;
+        let enrollment = getAfter(/databases/$(database)/documents/enrollments/$(request.auth.uid + '_' + classId));
+        return role('learner')
+          && resource.data.status == 'PUBLISHED'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['enrolledCount', 'updatedAt'])
+          && request.resource.data.enrolledCount == currentCount + 1
+          && (!resource.data.keys().hasAny(['maxStudents'])
+            || resource.data.maxStudents == null
+            || request.resource.data.enrolledCount <= resource.data.maxStudents)
+          && enrollment.data.classId == classId
+          && enrollment.data.learnerId == request.auth.uid
+          && enrollment.data.alumniId == resource.data.alumniId;
+      }
+
+      allow update: if (role('alumni') && resource.data.alumniId == request.auth.uid)
+        || isEnrollmentCountUpdate();
+      allow delete: if role('alumni') && resource.data.alumniId == request.auth.uid;
     }
     match /bookings/{bookingId} {
       allow read: if signedIn()
@@ -78,8 +97,39 @@ service cloud.firestore {
     }
     match /enrollments/{enrollmentId} {
       allow read: if signedIn()
-        && (resource.data.learnerId == request.auth.uid || resource.data.alumniId == request.auth.uid);
-      allow create: if role('learner') && request.resource.data.learnerId == request.auth.uid;
+        && (resource == null
+          || resource.data.learnerId == request.auth.uid
+          || resource.data.alumniId == request.auth.uid);
+      function matchingClassCountUpdate() {
+        let classPath = /databases/$(database)/documents/classes/$(request.resource.data.classId);
+        let classBefore = get(classPath);
+        let classAfter = getAfter(classPath);
+        let currentCount = classBefore.data.keys().hasAny(['enrolledCount'])
+          ? classBefore.data.enrolledCount
+          : 0;
+        return classBefore.data.status == 'PUBLISHED'
+          && classAfter.data.status == 'PUBLISHED'
+          && classAfter.data.alumniId == request.resource.data.alumniId
+          && classAfter.data.enrolledCount == currentCount + 1
+          && (!classBefore.data.keys().hasAny(['maxStudents'])
+            || classBefore.data.maxStudents == null
+            || classAfter.data.enrolledCount <= classBefore.data.maxStudents);
+      }
+      allow create: if role('learner')
+        && request.resource.data.keys().hasAll([
+          'classId', 'classTitle', 'learnerId', 'learnerName', 'alumniId',
+          'fee', 'status', 'paymentStatus', 'createdAt'
+        ])
+        && request.resource.data.learnerId == request.auth.uid
+        && request.resource.data.classId is string
+        && enrollmentId == request.auth.uid + '_' + request.resource.data.classId
+        && request.resource.data.learnerName is string
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.fullName == request.resource.data.learnerName
+        && request.resource.data.alumniId is string
+        && request.resource.data.fee is number
+        && request.resource.data.status == 'CONFIRMED'
+        && request.resource.data.paymentStatus == 'PAID'
+        && matchingClassCountUpdate();
       allow update: if signedIn()
         && (resource.data.learnerId == request.auth.uid || resource.data.alumniId == request.auth.uid);
     }
