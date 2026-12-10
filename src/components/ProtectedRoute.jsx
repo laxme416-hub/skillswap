@@ -22,7 +22,12 @@ export default function ProtectedRoute({ allowedRoles = [], children }) {
   if (profileStatus === 'invalid' || profileStatus === 'error') return <Navigate to="/account-recovery" replace />;
   if (!userProfile || !userProfile.role) return <LoadingScreen />;
   if (allowedRoles.length > 0 && !allowedRoles.includes(userProfile.role)) {
-    return <Navigate to={getRolePath(userProfile.role)} replace />;
+    const requiredRoles = allowedRoles.map((role) => role.charAt(0).toUpperCase() + role.slice(1)).join(' or ');
+    return <Navigate
+      to={getRolePath(userProfile.role)}
+      replace
+      state={{ accessMessage: `This page is available to ${requiredRoles} accounts only. Your ${userProfile.role} dashboard is shown instead.` }}
+    />;
   }
   return children;
 }

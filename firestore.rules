@@ -21,6 +21,26 @@ service cloud.firestore {
     match /teacherProfiles/{uid} {
       allow read: if signedIn();
       allow write: if role('teacher') && request.auth.uid == uid;
+
+      match /reservations/{reservationId} {
+        function matchingBooking() {
+          let booking = getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId));
+          return booking.data.teacherId == uid
+            && booking.data.learnerId == request.auth.uid
+            && booking.data.date == request.resource.data.date
+            && booking.data.time == request.resource.data.time;
+        }
+
+        allow read: if role('learner') || (role('teacher') && request.auth.uid == uid);
+        allow create: if role('learner')
+          && request.resource.data.keys().hasAll(['bookingId', 'teacherId', 'date', 'time', 'createdAt'])
+          && request.resource.data.teacherId == uid
+          && request.resource.data.bookingId is string
+          && request.resource.data.date is string
+          && request.resource.data.time is string
+          && matchingBooking();
+        allow delete: if role('teacher') && request.auth.uid == uid;
+      }
     }
     match /alumniProfiles/{uid} {
       allow read: if signedIn();
@@ -34,7 +54,25 @@ service cloud.firestore {
     match /bookings/{bookingId} {
       allow read: if signedIn()
         && (resource.data.learnerId == request.auth.uid || resource.data.teacherId == request.auth.uid);
-      allow create: if role('learner') && request.resource.data.learnerId == request.auth.uid;
+      allow create: if role('learner')
+        && request.resource.data.keys().hasAll([
+          'learnerId', 'learnerName', 'teacherId', 'teacherName', 'skill',
+          'date', 'time', 'message', 'fee', 'status', 'paymentStatus', 'createdAt'
+        ])
+        && request.resource.data.learnerId == request.auth.uid
+        && request.resource.data.learnerName is string
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.fullName == request.resource.data.learnerName
+        && request.resource.data.teacherId is string
+        && request.resource.data.teacherName is string
+        && request.resource.data.skill is string
+        && request.resource.data.date is string
+        && request.resource.data.time is string
+        && request.resource.data.message is string
+        && request.resource.data.fee is number
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.paymentStatus == 'UNPAID'
+        && get(/databases/$(database)/documents/users/$(request.resource.data.teacherId)).data.role == 'teacher'
+        && get(/databases/$(database)/documents/users/$(request.resource.data.teacherId)).data.fullName == request.resource.data.teacherName;
       allow update: if signedIn()
         && (resource.data.learnerId == request.auth.uid || resource.data.teacherId == request.auth.uid);
     }

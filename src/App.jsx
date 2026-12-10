@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
-  addDoc, collection, doc, getDocs, query, serverTimestamp, setDoc,
-  updateDoc, where, deleteDoc,
+  addDoc, collection, doc, getDoc, getDocs, query, serverTimestamp, setDoc,
+  runTransaction, updateDoc, where, deleteDoc,
 } from 'firebase/firestore';
 import {
   ArrowRight, BookOpen, CalendarDays, CheckCircle2, ChevronRight, CircleUserRound,
@@ -14,16 +14,10 @@ import ProtectedRoute, { RouteLoadingScreen } from './components/ProtectedRoute'
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { friendlyAuthError, getRolePath, validateRoleEmail } from './utils/authHelpers';
 import { getInitials } from './utils/stringUtils';
-
-const demoTeachers = [
-  { uid: 'demo1', fullName: 'Dr. Rohan Mehta', name: 'Dr. Rohan Mehta', skills: ['Python', 'Data Science'], headline: 'Data Science & Python Educator', about: 'Helping students build practical analytics and machine learning foundations.', experience: '8 years', fee: 1200, availability: ['2026-12-12', '2026-12-14'] },
-  { uid: 'demo2', fullName: 'Ananya Rao', name: 'Ananya Rao', skills: ['UI/UX', 'Figma', 'Design'], headline: 'Product & UX Design Mentor', about: 'Learn human-centred design through real product case studies.', experience: '6 years', fee: 900, availability: ['2026-12-13', '2026-12-16'] },
-  { uid: 'demo3', fullName: 'Vikram Shah', name: 'Vikram Shah', skills: ['Java', 'DSA', 'Backend'], headline: 'Software Engineering Mentor', about: 'Prepare for interviews and write maintainable backend systems.', experience: '10 years', fee: 1500, availability: ['2026-12-15', '2026-12-18'] },
-];
-const demoClasses = [
-  { classId: 'class1', alumniName: 'Neha Kapoor', title: 'Python for Business Analytics', skill: 'Python', description: 'A practical weekend cohort covering Python, Pandas and dashboards.', learningOutcomes: 'Build an end-to-end analytics project', fee: 1499, date: '2026-12-19', startTime: '10:00 AM', duration: '3 hours', enrolledCount: 18, maxStudents: 30, status: 'PUBLISHED' },
-  { classId: 'class2', alumniName: 'Arjun Menon', title: 'Digital Marketing Sprint', skill: 'Marketing', description: 'Create a complete campaign strategy from research to execution.', learningOutcomes: 'Plan and measure a campaign', fee: 999, date: '2026-12-21', startTime: '11:00 AM', duration: '2 hours', enrolledCount: 12, maxStudents: 25, status: 'PUBLISHED' },
-];
+import {
+  DEFAULT_TIME_SUGGESTIONS, formatTime, isSlotBooked, normalizeAvailability, normalizeTime,
+} from './utils/availability';
+import { createBooking, updateTeacherBookingStatus } from './services/bookingService';
 
 function cx(...classes) { return classes.filter(Boolean).join(' '); }
 function formatDate(value) {
@@ -32,6 +26,26 @@ function formatDate(value) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 function rupees(value) { return `₹${Number(value || 0).toLocaleString('en-IN')}`; }
+function normalizeTeacherSkills(value, baseFee) {
+  const parsedFee = baseFee === '' || baseFee === null || baseFee === undefined ? Number.NaN : Number(baseFee);
+  const fallbackFee = Number.isFinite(parsedFee) && parsedFee >= 0 ? parsedFee : null;
+  if (!Array.isArray(value)) return [];
+  return value.map((skill) => {
+    if (typeof skill === 'string') {
+      const name = skill.trim();
+      return name ? { name, description: '', fee: fallbackFee } : null;
+    }
+    if (!skill || typeof skill.name !== 'string' || !skill.name.trim()) return null;
+    const skillFee = skill.fee === '' || skill.fee === null || skill.fee === undefined
+      ? Number.NaN
+      : Number(skill.fee);
+    return {
+      name: skill.name.trim(),
+      description: typeof skill.description === 'string' ? skill.description : '',
+      fee: Number.isFinite(skillFee) && skillFee >= 0 ? skillFee : fallbackFee,
+    };
+  }).filter(Boolean);
+}
 
 function Logo({ light = false }) {
   return <button onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })} className="flex items-center gap-2" aria-label="Skill Swap home">
@@ -50,7 +64,7 @@ function Navbar({ profile }) {
       <Logo />
       <nav className="hidden items-center gap-8 text-sm font-medium text-[#68635E] md:flex">
         <button onClick={() => navigate('/')}>Home</button>
-        <button onClick={() => document.getElementById('explore')?.scrollIntoView()}>Explore Skills</button>
+        <button onClick={() => navigate('/learner/explore')}>Explore Skills</button>
         <button onClick={() => document.getElementById('about')?.scrollIntoView()}>About</button>
       </nav>
       {profile ? <button onClick={() => navigate(`/${profile.role}`)} className="hidden rounded-lg border border-[#D9D0C2] bg-white px-4 py-2 text-sm font-semibold md:block">Dashboard</button>
@@ -59,7 +73,7 @@ function Navbar({ profile }) {
     </div>
     {open && <div className="border-t border-[#E8E0D3] bg-white px-5 py-4 md:hidden">
       <button className="block w-full py-2 text-left" onClick={() => navigate('/')}>Home</button>
-      <button className="block w-full py-2 text-left" onClick={() => navigate('/explore')}>Explore Skills</button>
+      <button className="block w-full py-2 text-left" onClick={() => { navigate('/learner/explore'); setOpen(false); }}>Explore Skills</button>
       <button className="block w-full py-2 text-left" onClick={() => navigate(profile ? `/${profile.role}` : '/login')}>{profile ? 'Dashboard' : 'Login'}</button>
     </div>}
   </header>;
@@ -73,7 +87,7 @@ function Home({ profile }) {
     { role: 'alumni', title: 'Alumni', icon: Users, text: 'Create group classes and guide the next generation.', button: 'Continue as Alumni' },
   ];
   const chooseRole = (role) => navigate(profile ? `/${profile.role}` : `/register/${role}`);
-  const goSearch = () => navigate('/explore');
+  const goSearch = () => navigate('/learner/explore');
   return <div className="min-h-screen bg-[#F8F5EF]">
     <Navbar profile={profile} />
     <main>
@@ -125,6 +139,8 @@ function Home({ profile }) {
 
 function AuthPage({ mode, profile }) {
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnToExplore = location.state?.from === '/learner/explore';
   const { authLoading, profileLoading, profileStatus, isLoggingIn, isRegistering, login, register, googleSignIn, resetPassword: sendResetPassword } = useAuth();
   const parts = window.location.pathname.split('/');
   const requestedRole = parts[2] || 'learner';
@@ -137,9 +153,9 @@ function AuthPage({ mode, profile }) {
 
   useEffect(() => {
     if (profile && !authLoading && !profileLoading && !loading && !error) {
-      navigate(getRolePath(profile.role), { replace: true });
+      navigate(returnToExplore ? '/learner/explore' : getRolePath(profile.role), { replace: true });
     }
-  }, [authLoading, error, loading, navigate, profile, profileLoading]);
+  }, [authLoading, error, loading, navigate, profile, profileLoading, returnToExplore]);
 
   if (authLoading || profileLoading) return <RouteLoadingScreen />;
 
@@ -151,10 +167,10 @@ function AuthPage({ mode, profile }) {
     try {
       if (mode === 'register') {
         const createdProfile = await register({ role, fullName: form.name, email: form.email, password: form.password });
-        navigate(getRolePath(createdProfile.role), { replace: true });
+        navigate(returnToExplore ? '/learner/explore' : getRolePath(createdProfile.role), { replace: true });
       } else {
         const loadedProfile = await login({ email: form.email, password: form.password });
-        navigate(getRolePath(loadedProfile.role), { replace: true });
+        navigate(returnToExplore ? '/learner/explore' : getRolePath(loadedProfile.role), { replace: true });
       }
     } catch (err) { setError(friendlyAuthError(err)); } finally { setSubmitting(false); }
   };
@@ -162,7 +178,7 @@ function AuthPage({ mode, profile }) {
     setError(''); setSubmitting(true);
     try {
       const loadedProfile = await googleSignIn({ role, registration: mode === 'register' });
-      navigate(getRolePath(loadedProfile.role), { replace: true });
+      navigate(returnToExplore ? '/learner/explore' : getRolePath(loadedProfile.role), { replace: true });
     } catch (err) { setError(friendlyAuthError(err)); } finally { setSubmitting(false); }
   };
   const resetPassword = async () => {
@@ -253,6 +269,7 @@ function AccountRecovery() {
 
 function Sidebar({ role, active, children }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { logout, isLoggingOut } = useAuth();
   const [open, setOpen] = useState(false);
   const items = role === 'learner'
@@ -267,7 +284,7 @@ function Sidebar({ role, active, children }) {
   const nav = <div className="flex h-full flex-col">
     <div className="border-b border-[#EEE7DB] px-5 py-5"><Logo /></div>
     <nav className="soft-scroll flex-1 space-y-1 overflow-y-auto px-3 py-5">
-      {items.map(([key,label,Icon]) => <button key={key} onClick={() => { navigate(`/${role}/${key}`); setOpen(false); }} className={cx('flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold', active === key ? 'bg-[#F1E7E4] text-[#A63D40]' : 'text-[#716B65] hover:bg-[#F5F1E9]')}><Icon size={18} />{label}</button>)}
+      {items.map(([key,label,Icon]) => <button key={key} onClick={() => { navigate(role === 'learner' && key === 'explore' ? '/learner/explore' : role === 'teacher' && key === 'requests' ? '/teacher/bookings' : `/${role}/${key}`); setOpen(false); }} className={cx('flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold', active === key ? 'bg-[#F1E7E4] text-[#A63D40]' : 'text-[#716B65] hover:bg-[#F5F1E9]')}><Icon size={18} />{label}</button>)}
     </nav>
     <button onClick={handleLogout} disabled={isLoggingOut} className="m-3 flex items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold text-[#716B65] hover:bg-[#F5F1E9] disabled:opacity-60"><LogOut size={18} />{isLoggingOut ? 'Logging out...' : 'Logout'}</button>
   </div>;
@@ -275,7 +292,7 @@ function Sidebar({ role, active, children }) {
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 border-r border-[#E8E0D3] bg-white lg:block">{nav}</aside>
     {open && <div className="fixed inset-0 z-50 lg:hidden"><button className="absolute inset-0 bg-black/25" onClick={() => setOpen(false)} aria-label="Close navigation" /><aside className="relative h-full w-72 bg-white">{nav}</aside></div>}
     <header className="sticky top-0 z-20 flex h-16 items-center justify-between border-b border-[#E8E0D3] bg-[#F8F5EF]/95 px-4 backdrop-blur lg:hidden"><button onClick={() => setOpen(true)}><Menu /></button><Logo /></header>
-    <main className="lg:ml-64"><div className="mx-auto max-w-6xl px-4 py-6 lg:px-8 lg:py-8">{children}</div></main>
+    <main className="lg:ml-64"><div className="mx-auto max-w-6xl px-4 py-6 lg:px-8 lg:py-8">{location.state?.accessMessage && <p role="alert" className="mb-5 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm font-semibold text-[#8E3538]">{location.state.accessMessage}</p>}{children}</div></main>
   </div>;
 }
 
@@ -298,47 +315,141 @@ function ExploreSkills({ profile }) {
   const [queryText, setQueryText] = useState(new URLSearchParams(window.location.search).get('q') || '');
   const [filter, setFilter] = useState('All');
   const [loading, setLoading] = useState(true);
-  const [teachers, setTeachers] = useState(demoTeachers);
-  const [classes, setClasses] = useState(demoClasses);
+  const [loadError, setLoadError] = useState('');
+  const [teachers, setTeachers] = useState([]);
+  const [classes, setClasses] = useState([]);
   const [selected, setSelected] = useState(null);
   const [payment, setPayment] = useState(null);
-  const [booking, setBooking] = useState({ date:'', time:'', message:'' });
+  const [booking, setBooking] = useState({ skill: '', date: '', time: '', message: '' });
+  const [teacherBookingState, setTeacherBookingState] = useState({ teacherId: null, bookings: [], error: '' });
+  const [bookingSubmitting, setBookingSubmitting] = useState(false);
   const [toast, setToast] = useState('');
+  const [toastError, setToastError] = useState(false);
+  const notify = (message, isError = false) => {
+    setToast(message);
+    setToastError(isError);
+  };
   useEffect(() => {
     let active = true;
     (async () => {
       try {
         const [teacherSnap, classSnap] = await Promise.all([getDocs(collection(db, 'teacherProfiles')), getDocs(query(collection(db, 'classes'), where('status','==','PUBLISHED')))]);
         if (!active) return;
-        if (!teacherSnap.empty) setTeachers(teacherSnap.docs.map((d) => ({ uid:d.id, ...d.data() })));
-        if (!classSnap.empty) setClasses(classSnap.docs.map((d) => ({ classId:d.id, ...d.data() })));
+        const teacherProfiles = await Promise.all(teacherSnap.docs.map(async (teacherDoc) => {
+          const teacherData = teacherDoc.data();
+          const userSnapshot = await getDoc(doc(db, 'users', teacherDoc.id));
+          const userData = userSnapshot.exists() ? userSnapshot.data() : {};
+          const parsedFee = teacherData.fee === null || teacherData.fee === undefined || teacherData.fee === ''
+            ? Number.NaN
+            : Number(teacherData.fee);
+
+          return {
+            ...teacherData,
+            uid: teacherDoc.id,
+            fullName: typeof userData.fullName === 'string' ? userData.fullName.trim() : '',
+            fee: Number.isFinite(parsedFee) && parsedFee >= 0 ? parsedFee : null,
+            skills: normalizeTeacherSkills(teacherData.skills, teacherData.fee),
+            availability: normalizeAvailability(teacherData.availability),
+          };
+        }));
+        if (active) {
+          setTeachers(teacherProfiles);
+          setClasses(classSnap.docs.map((classDoc) => ({ classId: classDoc.id, ...classDoc.data() })));
+        }
       } catch (error) {
-        console.warn('Using demo results because Firestore search could not be loaded.', error);
+        if (active) setLoadError(friendlyAuthError(error));
       }
       finally { if (active) setLoading(false); }
     })();
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    if (!selected) return undefined;
+    let active = true;
+    getDocs(query(collection(db, 'bookings'), where('teacherId', '==', selected.uid)))
+      .then((snapshot) => {
+        if (active) setTeacherBookingState({
+          teacherId: selected.uid,
+          bookings: snapshot.docs.map((bookingDoc) => ({ id: bookingDoc.id, ...bookingDoc.data() })),
+          error: '',
+        });
+      })
+      .catch((error) => {
+        if (active) setTeacherBookingState({ teacherId: selected.uid, bookings: [], error: friendlyAuthError(error) });
+      });
+    return () => { active = false; };
+  }, [selected]);
+  const bookingLoading = Boolean(selected && teacherBookingState.teacherId !== selected.uid);
+  const bookingError = selected && teacherBookingState.teacherId === selected.uid ? teacherBookingState.error : '';
+  const teacherBookings = selected && teacherBookingState.teacherId === selected.uid
+    ? teacherBookingState.bookings
+    : [];
   const term = queryText.trim().toLowerCase();
   const teacherResults = term ? teachers.filter((t) => {
-    const skillsMatch = Array.isArray(t.skills) && t.skills.some((skill) => typeof skill === 'string' && skill.toLowerCase().includes(term));
+    const skillsMatch = t.skills.some((skill) => skill.name.toLowerCase().includes(term));
     const nameMatch = typeof t.fullName === 'string' && t.fullName.toLowerCase().includes(term);
     return skillsMatch || nameMatch;
   }) : teachers;
-  const classResults = term ? classes.filter((c) => `${c.title} ${c.skill} ${c.description}`.toLowerCase().includes(term)) : classes;
+  const classResults = term ? classes.filter((item) => [item.title, item.skill, item.description]
+    .filter((value) => typeof value === 'string')
+    .join(' ')
+    .toLowerCase()
+    .includes(term)) : classes;
   const showTeachers = filter !== 'Classes';
   const showClasses = filter !== 'Teachers';
   const total = (showTeachers ? teacherResults.length : 0) + (showClasses ? classResults.length : 0);
-  const submitBooking = async () => {
-    if (!booking.date || !booking.time) { setToast('Please choose a date and time.'); return; }
-    if (booking.date < new Date().toISOString().slice(0,10)) { setToast('Past dates cannot be booked.'); return; }
-    try {
-      await addDoc(collection(db,'bookings'), { learnerId:auth.currentUser?.uid || 'demo', learnerName:profile?.fullName || 'Demo Learner', teacherId:selected.uid, teacherName:selected.fullName || selected.name, skill:(selected.skills || ['Skill'])[0], date:booking.date, time:booking.time, message:booking.message, fee:selected.fee || 1000, status:'PENDING', paymentStatus:'UNPAID', createdAt:serverTimestamp() });
-    } catch (error) {
-      setToast(error.message || 'Could not submit the booking.');
+  const availableDates = selected
+    ? selected.availability.filter((item) => item.date >= new Date().toISOString().slice(0, 10)
+      && item.slots.some((slot) => !isSlotBooked(teacherBookings, item.date, slot)))
+    : [];
+  const availableSlots = selected
+    ? selected.availability.find((item) => item.date === booking.date)?.slots
+      .filter((slot) => !isSlotBooked(teacherBookings, booking.date, slot)) || []
+    : [];
+  const selectedSkill = selected?.skills.find((skill) => skill.name === booking.skill);
+  const selectedFee = selectedSkill?.fee;
+
+  const startBooking = (teacher) => {
+    if (!teacher.uid || !teacher.fullName) {
+      notify('This teacher is missing a name in their user profile. Please choose another teacher.', true);
       return;
     }
-    setPayment(null); setSelected(null); setToast('Booking request submitted.');
+    if (teacher.skills.length === 0) {
+      notify('This teacher has not added a bookable skill yet.', true);
+      return;
+    }
+    notify('');
+    setBooking({ skill: teacher.skills[0].name, date: '', time: '', message: '' });
+    setTeacherBookingState({ teacherId: null, bookings: [], error: '' });
+    setSelected(teacher);
+    setPayment(null);
+  };
+  const submitBooking = async () => {
+    notify('');
+    if (!selected || !profile?.uid) { notify('Your account or selected teacher could not be verified.', true); return; }
+    if (bookingLoading || bookingError) { notify('Teacher booking availability could not be verified. Please retry.', true); return; }
+    if (!booking.skill || !booking.date || !booking.time) { notify('Choose a skill, available date and time slot.', true); return; }
+    if (!availableSlots.includes(booking.time)) { notify('That time slot is no longer available. Choose another slot.', true); return; }
+    setBookingSubmitting(true);
+    try {
+      await createBooking({
+        learner: profile,
+        teacherId: selected.uid,
+        skill: booking.skill,
+        date: booking.date,
+        time: booking.time,
+        message: booking.message,
+        fee: selectedFee,
+      });
+    } catch (error) {
+      notify(friendlyAuthError(error) || 'Could not submit the booking.', true);
+      return;
+    } finally {
+      setBookingSubmitting(false);
+    }
+    setSelected(null);
+    setBooking({ skill: '', date: '', time: '', message: '' });
+    notify('Booking request submitted.');
   };
   const joinClass = async (item) => {
     try {
@@ -346,23 +457,24 @@ function ExploreSkills({ profile }) {
       const local = JSON.parse(localStorage.getItem('skillSwapEnrollments') || '[]');
       localStorage.setItem('skillSwapEnrollments', JSON.stringify([...local, item.classId]));
     } catch (error) {
-      setToast(error.message || 'Could not complete the enrollment.');
+      notify(error.message || 'Could not complete the enrollment.', true);
       return;
     }
-    setPayment(null); setToast('Payment confirmed. You are enrolled!');
+    setPayment(null); notify('Payment confirmed. You are enrolled!');
   };
   return <Sidebar role="learner" active="explore">
     <PageTitle title="Explore Skills" subtitle="Search teachers and alumni-led group classes." />
     <div className="rounded-xl border border-[#E5DDD0] bg-white p-3"><div className="flex gap-2"><Search className="ml-2 mt-3 text-[#978F84]" size={20} /><input value={queryText} onChange={(e) => setQueryText(e.target.value)} placeholder="Search for skills like Python, Java, UI/UX, Marketing..." className="w-full px-2 py-2 outline-none" /></div></div>
     <div className="mt-5 flex gap-2">{['All','Teachers','Classes'].map((item) => <button key={item} onClick={() => setFilter(item)} className={cx('rounded-full px-4 py-2 text-sm font-semibold',filter===item?'bg-[#292725] text-white':'border border-[#DDD4C6] bg-white')}>{item}</button>)}</div>
-    {toast && <div className="mt-5 rounded-lg bg-[#EDF5EF] px-4 py-3 text-sm font-semibold text-[#4D735B]">{toast}</div>}
-    {loading ? <div className="mt-6"><Loader /></div> : total === 0 ? <div className="mt-6 rounded-xl border border-dashed border-[#D8CFC1] bg-white py-16 text-center"><Search className="mx-auto text-[#A99F91]" /><h3 className="mt-3 font-bold">No results found</h3><p className="mt-1 text-sm text-[#817970]">Try a broader skill name.</p></div> :
+    {toast && <div role={toastError ? 'alert' : 'status'} className={cx('mt-5 rounded-lg px-4 py-3 text-sm font-semibold', toastError ? 'bg-[#F8EAEA] text-[#8E3538]' : 'bg-[#EDF5EF] text-[#4D735B]')}>{toast}</div>}
+    {loadError && <p role="alert" className="mt-5 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{loadError}</p>}
+    {loading ? <div className="mt-6"><Loader /></div> : loadError ? null : total === 0 ? <div className="mt-6 rounded-xl border border-dashed border-[#D8CFC1] bg-white py-16 text-center"><Search className="mx-auto text-[#A99F91]" /><h3 className="mt-3 font-bold">{term ? 'No results found' : 'No teachers or classes available yet'}</h3><p className="mt-1 text-sm text-[#817970]">{term ? 'Try a broader skill name.' : 'Check back when teachers and alumni publish their offerings.'}</p></div> :
       <div className="mt-6 grid gap-5 md:grid-cols-2">
         {showTeachers && teacherResults.map((t) => <article key={t.uid} className="rounded-xl border border-[#E5DDD0] bg-white p-5">
-          <div className="flex items-start justify-between"><div className="flex items-center gap-3"><span className="grid h-12 w-12 place-items-center rounded-full bg-[#F1E7E4] text-sm font-bold text-[#A63D40]">{getInitials(t.fullName || t.name)}</span><div><h3 className="font-bold">{t.fullName || t.name}</h3><p className="text-xs text-[#817970]">{t.headline || 'Skill Swap Teacher'}</p></div></div><span className="flex items-center gap-1 text-xs font-bold"><Star size={14} fill="#D3A84A" color="#D3A84A" />4.8</span></div>
+          <div className="flex items-start justify-between"><div className="flex items-center gap-3"><span className="grid h-12 w-12 place-items-center rounded-full bg-[#F1E7E4] text-sm font-bold text-[#A63D40]">{getInitials(t.fullName)}</span><div><h3 className="font-bold">{t.fullName || 'Teacher profile incomplete'}</h3><p className="text-xs text-[#817970]">{t.headline || 'Skill Swap Teacher'}</p>{!t.fullName&&<p className="mt-1 text-xs text-[#8E3538]">Booking disabled: user profile has no full name.</p>}</div></div><span className="flex items-center gap-1 text-xs font-bold"><Star size={14} fill="#D3A84A" color="#D3A84A" />4.8</span></div>
           <p className="mt-4 line-clamp-2 text-sm leading-6 text-[#756F68]">{t.about || 'Experienced mentor offering focused individual sessions.'}</p>
-          <div className="mt-4 flex flex-wrap gap-2">{(Array.isArray(t.skills) ? t.skills : []).filter((skill) => typeof skill === 'string').map((skill) => <span key={skill} className="rounded-full bg-[#F4F1EA] px-2.5 py-1 text-xs font-semibold">{skill}</span>)}</div>
-          <div className="mt-5 flex items-center justify-between border-t border-[#EEE7DB] pt-4"><div><p className="text-xs text-[#817970]">{t.experience || 'Experienced'} experience</p><p className="mt-1 font-bold">{rupees(t.fee || 1000)} <span className="text-xs font-normal text-[#817970]">/ hour</span></p></div><button onClick={() => { setSelected(t); setPayment(null); }} className="rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Book Session</button></div>
+          <div className="mt-4 flex flex-wrap gap-2">{t.skills.map((skill) => <span key={skill.name} className="rounded-full bg-[#F4F1EA] px-2.5 py-1 text-xs font-semibold">{skill.name}</span>)}</div>
+          <div className="mt-5 flex items-center justify-between border-t border-[#EEE7DB] pt-4"><div><p className="text-xs text-[#817970]">{t.experience || 'Experienced'} experience</p><p className="mt-1 font-bold">{t.skills.some((skill) => Number.isFinite(skill.fee)) ? rupees(t.skills.find((skill) => Number.isFinite(skill.fee)).fee) : 'Fee unavailable'} <span className="text-xs font-normal text-[#817970]">/ hour</span></p></div><button disabled={!t.fullName || t.skills.length === 0} onClick={() => startBooking(t)} className="rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">Book Session</button></div>
         </article>)}
         {showClasses && classResults.map((c) => <article key={c.classId} className="rounded-xl border border-[#E5DDD0] bg-white p-5">
           <div className="flex items-start justify-between"><span className="rounded-full bg-[#EDF3EF] px-2.5 py-1 text-xs font-bold text-[#527061]">Alumni class</span><span className="text-sm font-bold">{rupees(c.fee)}</span></div>
@@ -373,10 +485,18 @@ function ExploreSkills({ profile }) {
         </article>)}
       </div>}
     {selected && <Modal title="Book a session" onClose={() => setSelected(null)}>
-      <div className="mb-5"><p className="text-sm text-[#817970]">Booking with</p><h3 className="text-lg font-bold">{selected.fullName || selected.name}</h3></div>
-      <div className="grid gap-4 sm:grid-cols-2"><div><label className="text-sm font-semibold">Available date</label><input type="date" min={new Date().toISOString().slice(0,10)} value={booking.date} onChange={(e)=>setBooking({...booking,date:e.target.value})} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5" /></div><div><label className="text-sm font-semibold">Time</label><select value={booking.time} onChange={(e)=>setBooking({...booking,time:e.target.value})} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"><option value="">Select time</option><option>09:00 AM</option><option>11:00 AM</option><option>02:00 PM</option><option>05:00 PM</option></select></div></div>
-      <label className="mt-4 block text-sm font-semibold">What would you like to learn?</label><textarea value={booking.message} onChange={(e)=>setBooking({...booking,message:e.target.value})} rows={4} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5" />
-      <button onClick={submitBooking} className="mt-5 w-full rounded-lg bg-[#A63D40] py-3 font-bold text-white">Submit request</button>
+      <div className="mb-5"><p className="text-sm text-[#817970]">Booking with</p><h3 className="text-lg font-bold">{selected.fullName}</h3><p className="mt-1 text-sm text-[#817970]">{selected.headline || 'Teacher'}</p></div>
+      {bookingError && <p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-3 py-2 text-sm text-[#8E3538]">{bookingError}</p>}
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div><label className="text-sm font-semibold">Skill</label><select value={booking.skill} onChange={(event) => setBooking({ ...booking, skill: event.target.value })} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"><option value="">Select skill</option>{selected.skills.map((skill) => <option key={skill.name} value={skill.name}>{skill.name}</option>)}</select></div>
+        <div><label className="text-sm font-semibold">Hourly fee</label><p className="mt-2 rounded-lg border border-[#DDD4C6] bg-[#F8F5EF] px-3 py-2.5 font-bold">{Number.isFinite(selectedFee) ? rupees(selectedFee) : 'Fee unavailable'}</p></div>
+        <div><label className="text-sm font-semibold">Available date</label><select value={booking.date} onChange={(event) => setBooking({ ...booking, date: event.target.value, time: '' })} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"><option value="">Select available date</option>{availableDates.map((item) => <option key={item.date} value={item.date}>{formatDate(item.date)}</option>)}</select></div>
+        <div><label className="text-sm font-semibold">Available time</label><select value={booking.time} onChange={(event) => setBooking({ ...booking, time: event.target.value })} disabled={!booking.date || bookingLoading} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5 disabled:bg-[#F8F5EF]"><option value="">{bookingLoading ? 'Checking slots...' : 'Select available time'}</option>{availableSlots.map((slot) => <option key={slot} value={slot}>{formatTime(slot)}</option>)}</select></div>
+      </div>
+      {availableDates.length === 0 && !bookingLoading && <p className="mt-3 text-sm text-[#817970]">This teacher has no future, unbooked availability.</p>}
+      <label className="mt-4 block text-sm font-semibold">Message to the teacher</label><textarea value={booking.message} onChange={(event) => setBooking({ ...booking, message: event.target.value })} rows={3} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5" />
+      <div className="mt-4 flex items-center justify-between rounded-lg bg-[#F6F2EA] p-4"><span className="text-sm text-[#817970]">Total for one hour</span><strong className="text-lg">{Number.isFinite(selectedFee) ? rupees(selectedFee) : 'Fee unavailable'}</strong></div>
+      <button onClick={submitBooking} disabled={bookingSubmitting || bookingLoading || Boolean(bookingError) || !booking.date || !booking.time || !Number.isFinite(selectedFee)} className="mt-5 w-full rounded-lg bg-[#A63D40] py-3 font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{bookingSubmitting ? 'Confirming...' : 'Confirm Booking'}</button>
     </Modal>}
     {payment && <Modal title="Dummy payment confirmation" onClose={() => setPayment(null)}><div className="text-center"><span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[#EDF3EF] text-[#527061]"><Wallet /></span><h3 className="mt-4 text-xl font-bold">{payment.type==='class'?payment.item.title:'Complete session payment'}</h3><p className="mt-2 text-sm text-[#817970]">No real money will be charged.</p><div className="my-5 rounded-lg bg-[#F6F2EA] p-4"><p className="text-sm text-[#817970]">Amount due</p><p className="mt-1 text-2xl font-bold">{rupees(payment.type==='class'?payment.item.fee:payment.item?.fee)}</p></div><button onClick={() => payment.type==='class'?joinClass(payment.item):setPayment(null)} className="w-full rounded-lg bg-[#A63D40] py-3 font-bold text-white">Confirm Payment</button></div></Modal>}
   </Sidebar>;
@@ -416,9 +536,9 @@ function LearnerDashboard({ profile, page='dashboard' }) {
       <PageTitle title="Learner Dashboard" subtitle={`Welcome, ${profile?.fullName || 'Learner'}. Here's your learning overview.`} />
       {dataError && <p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p>}
       {loading?<Loader/>:<><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><StatCard label="Total bookings" value={total} icon={CalendarDays}/><StatCard label="Pending requests" value={pending} icon={Clock3}/><StatCard label="Approved sessions" value={approved} icon={CheckCircle2} tone="green"/><StatCard label="Enrolled classes" value={enrolled.length} icon={Users} tone="green"/></div>
-      <section className="mt-7"><div className="mb-4 flex items-center justify-between"><h2 className="text-xl font-bold">Recent bookings</h2><button onClick={()=>navigate('/learner/bookings')} className="text-sm font-bold text-[#A63D40]">View all</button></div>{bookings.length?<div className="grid gap-3">{bookings.slice(0,3).map((b)=><div key={b.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{b.teacherName}</p><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {b.time}</p></div><div className="flex items-center gap-3"><Status value={b.status}/>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="rounded-lg bg-[#A63D40] px-3 py-2 text-xs font-bold text-white">Pay Now</button>}</div></div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-10 text-center"><p className="text-sm text-[#817970]">No bookings yet.</p><button onClick={()=>navigate('/explore')} className="mt-3 text-sm font-bold text-[#A63D40]">Explore skills</button></div>}</section></>}
+      <section className="mt-7"><div className="mb-4 flex items-center justify-between"><h2 className="text-xl font-bold">Recent bookings</h2><button onClick={()=>navigate('/learner/bookings')} className="text-sm font-bold text-[#A63D40]">View all</button></div>{bookings.length?<div className="grid gap-3">{bookings.slice(0,3).map((b)=><div key={b.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{b.teacherName}</p><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p></div><div className="flex items-center gap-3"><Status value={b.status}/>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="rounded-lg bg-[#A63D40] px-3 py-2 text-xs font-bold text-white">Pay Now</button>}</div></div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-10 text-center"><p className="text-sm text-[#817970]">No bookings yet.</p><button onClick={()=>navigate('/learner/explore')} className="mt-3 text-sm font-bold text-[#A63D40]">Explore skills</button></div>}</section></>}
     </>,
-    bookings: <><PageTitle title="My Bookings" subtitle="Track your individual teacher sessions." />{loading?<Loader/>:bookings.length?<div className="grid gap-3">{bookings.map((b)=><div key={b.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap justify-between gap-3"><div><h3 className="font-bold">{b.teacherName}</h3><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {b.time}</p></div><Status value={b.status}/></div><p className="mt-4 text-sm text-[#756F68]">{b.message || 'No message added.'}</p>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="mt-4 rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Pay Now</button>}</div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No booking requests yet.</div>}</>,
+    bookings: <><PageTitle title="My Bookings" subtitle="Track your individual teacher sessions." />{loading?<Loader/>:bookings.length?<div className="grid gap-3">{bookings.map((b)=><div key={b.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap justify-between gap-3"><div><h3 className="font-bold">{b.teacherName}</h3><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p></div><Status value={b.status}/></div><p className="mt-4 text-sm text-[#756F68]">{b.message || 'No message added.'}</p>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="mt-4 rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Pay Now</button>}</div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No booking requests yet.</div>}</>,
     classes: <><PageTitle title="My Classes" subtitle="Your enrolled alumni group classes." />{enrolled.length?<div className="grid gap-4 md:grid-cols-2">{enrolled.map((e)=><div key={e.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><h3 className="font-bold">Enrolled class</h3><p className="mt-2 text-sm text-[#817970]">Class ID: {e.classId}</p><div className="mt-4 flex gap-2"><Status value={e.status}/><Status value={e.paymentStatus}/></div></div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No enrolled classes yet.</div>}</>,
     profile: <><PageTitle title="My Profile" subtitle="Personal learner information." /><div className="rounded-xl border border-[#E5DDD0] bg-white p-6"><div className="flex items-center gap-4"><span className="grid h-16 w-16 place-items-center rounded-full bg-[#F1E7E4] text-xl font-bold text-[#A63D40]">{getInitials(profile?.fullName)}</span><div><h2 className="text-xl font-bold">{profile?.fullName}</h2><p className="text-sm text-[#817970]">{profile?.email}</p></div></div><div className="mt-6 grid gap-4 sm:grid-cols-2"><div><p className="text-xs text-[#817970]">Role</p><p className="mt-1 font-semibold capitalize">{profile?.role}</p></div><div><p className="text-xs text-[#817970]">Enrolled classes</p><p className="mt-1 font-semibold">{enrolled.length}</p></div></div></div></>,
   };
@@ -433,28 +553,170 @@ function TeacherDashboard({ profile, page='dashboard' }) {
   const [skills,setSkills]=useState([]);
   const [availability,setAvailability]=useState([]);
   const [newSkill,setNewSkill]=useState({name:'',description:'',fee:''});
-  const [date,setDate]=useState(''); const [time,setTime]=useState('');
+  const [date,setDate]=useState('');
+  const [time,setTime]=useState('');
   const [toast,setToast]=useState('');
+  const [saving,setSaving]=useState(false);
   useEffect(()=>{
     let active=true;
     if(!profile?.uid)return undefined;
-    getDocs(query(collection(db,'bookings'),where('teacherId','==',profile.uid)))
-      .then(snapshot=>{if(active)setBookings(snapshot.docs.map(d=>({id:d.id,...d.data()})));})
+    Promise.all([
+      getDocs(query(collection(db,'bookings'),where('teacherId','==',profile.uid))),
+      getDoc(doc(db,'teacherProfiles',profile.uid)),
+    ])
+      .then(([bookingSnapshot,profileSnapshot])=>{
+        if(!active)return;
+        setBookings(bookingSnapshot.docs.map(d=>({id:d.id,...d.data()})));
+        const teacherData=profileSnapshot.exists()?profileSnapshot.data():{};
+        const loadedSkills=normalizeTeacherSkills(teacherData.skills,teacherData.fee);
+        setSkills(loadedSkills);
+        setAvailability(normalizeAvailability(teacherData.availability));
+        setProfileForm({
+          headline:typeof teacherData.headline==='string'?teacherData.headline:'',
+          about:typeof teacherData.about==='string'?teacherData.about:'',
+          experience:typeof teacherData.experience==='string'?teacherData.experience:'',
+          education:typeof teacherData.education==='string'?teacherData.education:'',
+          skills:loadedSkills.map(skill=>skill.name).join(', '),
+          fee:teacherData.fee===undefined||teacherData.fee===null?'':String(teacherData.fee),
+        });
+      })
       .catch(error=>{if(active)setDataError(friendlyAuthError(error));})
       .finally(()=>{if(active)setLoading(false);});
     return()=>{active=false;};
   },[profile?.uid]);
-  const updateStatus=async(b,status)=>{ try{await updateDoc(doc(db,'bookings',b.id),{status});setBookings(items=>items.map(i=>i.id===b.id?{...i,status}:i));setToast(`Booking ${typeof status==='string'?status.toLowerCase():'updated'}.`);}catch(e){setToast(e.message);} };
-  const saveProfile=async()=>{ try{await setDoc(doc(db,'teacherProfiles',profile.uid),{uid:profile.uid,headline:profileForm.headline,about:profileForm.about,experience:profileForm.experience,education:profileForm.education,skills:profileForm.skills.split(',').map(s=>s.trim()).filter(Boolean),fee:Number(profileForm.fee),availability,updatedAt:serverTimestamp()},{merge:true});setToast('Profile saved.');}catch(e){setToast(e.message);} };
+  const updateStatus=async(booking,status)=>{
+    try{
+      await updateTeacherBookingStatus({bookingId:booking.id,teacherId:profile.uid,status});
+      setBookings(items=>items.map(item=>item.id===booking.id?{...item,status}:item));
+      setToast(`Booking ${status.toLowerCase()}.`);
+    }catch(error){setToast(friendlyAuthError(error));}
+  };
+  const saveProfile=async()=>{
+    const skillNames=profileForm.skills.split(',').map(name=>name.trim()).filter(Boolean);
+    const updatedSkills=skillNames.map(name=>skills.find(skill=>skill.name.toLowerCase()===name.toLowerCase())||{
+      name,description:'',fee:profileForm.fee===''?null:Number(profileForm.fee),
+    });
+    const fee=Number(profileForm.fee);
+    if(profileForm.fee!==''&&(!Number.isFinite(fee)||fee<0)){setToast('Enter a valid non-negative hourly fee.');return;}
+    setSaving(true);
+    try{
+      await setDoc(doc(db,'teacherProfiles',profile.uid),{
+        uid:profile.uid,headline:profileForm.headline,about:profileForm.about,experience:profileForm.experience,
+        education:profileForm.education,skills:updatedSkills,fee:profileForm.fee===''?null:fee,
+        updatedAt:serverTimestamp(),
+      },{merge:true});
+      setSkills(updatedSkills);
+      setAvailability(normalizeAvailability(availability));
+      setToast('Profile saved.');
+    }catch(error){setToast(friendlyAuthError(error));}
+    finally{setSaving(false);}
+  };
+  const saveSkills=async(nextSkills)=>{
+    setSaving(true);
+    try{
+      const updates={uid:profile.uid,skills:nextSkills,updatedAt:serverTimestamp()};
+      const fee=Number(profileForm.fee);
+      if(profileForm.fee!==''&&Number.isFinite(fee)&&fee>=0)updates.fee=fee;
+      await setDoc(doc(db,'teacherProfiles',profile.uid),updates,{merge:true});
+      setSkills(nextSkills);
+      setProfileForm(form=>({...form,skills:nextSkills.map(skill=>skill.name).join(', ')}));
+      setToast('Skills saved.');
+      return true;
+    }catch(error){setToast(friendlyAuthError(error));return false;}
+    finally{setSaving(false);}
+  };
+  const addSkill=async()=>{
+    const name=newSkill.name.trim();
+    const fee=Number(newSkill.fee);
+    if(!name||newSkill.fee===''||!Number.isFinite(fee)||fee<0){setToast('Enter a skill name and a valid hourly fee.');return;}
+    if(skills.some(skill=>skill.name.toLowerCase()===name.toLowerCase())){setToast('That skill has already been added.');return;}
+    const nextSkills=[...skills,{name,description:newSkill.description.trim(),fee}];
+    if(await saveSkills(nextSkills))setNewSkill({name:'',description:'',fee:''});
+  };
+  const isReserved=(slotDate,slotTime)=>isSlotBooked(bookings,slotDate,slotTime);
+  const addAvailabilityDate=()=>{
+    if(!date||date<new Date().toISOString().slice(0,10)){setToast('Choose a valid date from today onward.');return;}
+    if(availability.some(item=>item.date===date)){setToast('That date is already listed. Add another time slot to it.');return;}
+    setAvailability(normalizeAvailability([...availability,{date,slots:[]}]));
+    setToast(`${formatDate(date)} added. Add one or more time slots.`);
+  };
+  const addAvailabilitySlot=(value)=>{
+    const normalizedTime=normalizeTime(value);
+    if(!date||date<new Date().toISOString().slice(0,10)){setToast('Choose a valid date from today onward first.');return;}
+    if(!normalizedTime){setToast('Choose a valid time.');return;}
+    if(isReserved(date,normalizedTime)){setToast('That time is already reserved by an active booking.');return;}
+    const current=availability.find(item=>item.date===date);
+    if(current?.slots.includes(normalizedTime)){setToast('That time slot is already listed for this date.');return;}
+    setAvailability(normalizeAvailability([...availability,{date,slots:[normalizedTime]}]));
+    setTime('');
+  };
+  const updateAvailabilityDate=(oldDate,newDate)=>{
+    if(!newDate||newDate<new Date().toISOString().slice(0,10)){setToast('Choose a valid date from today onward.');return;}
+    if(oldDate!==newDate&&availability.some(item=>item.date===newDate)){setToast('Availability already exists for that date.');return;}
+    const current=availability.find(item=>item.date===oldDate);
+    if(current?.slots.some(slot=>isReserved(oldDate,slot))){setToast('A date with active bookings cannot be changed.');return;}
+    setAvailability(normalizeAvailability(availability.map(item=>item.date===oldDate?{...item,date:newDate}:item)));
+  };
+  const updateAvailabilitySlot=(slotDate,oldTime,newTime)=>{
+    const normalizedTime=normalizeTime(newTime);
+    if(!normalizedTime){setToast('Choose a valid time.');return;}
+    if(isReserved(slotDate,oldTime)){setToast('A time slot with an active booking cannot be changed.');return;}
+    const entry=availability.find(item=>item.date===slotDate);
+    if(entry?.slots.includes(normalizedTime)&&oldTime!==normalizedTime){setToast('That time slot already exists for this date.');return;}
+    setAvailability(availability.map(item=>item.date===slotDate?{...item,slots:item.slots.map(slot=>slot===oldTime?normalizedTime:slot)}:item));
+  };
+  const removeAvailabilitySlot=(slotDate,slotTime)=>{
+    if(isReserved(slotDate,slotTime)){setToast('A time slot with an active booking cannot be removed.');return;}
+    setAvailability(availability.map(item=>item.date===slotDate?{...item,slots:item.slots.filter(slot=>slot!==slotTime)}:item));
+  };
+  const removeAvailabilityDate=(slotDate)=>{
+    const entry=availability.find(item=>item.date===slotDate);
+    if(entry?.slots.some(slot=>isReserved(slotDate,slot))){setToast('A date with active bookings cannot be removed.');return;}
+    setAvailability(availability.filter(item=>item.date!==slotDate));
+  };
+  const saveAvailability=async()=>{
+    setSaving(true);
+    try{
+      const teacherRef=doc(db,'teacherProfiles',profile.uid);
+      const nextAvailability=normalizeAvailability(availability);
+      const bookingSnapshot=await getDocs(query(collection(db,'bookings'),where('teacherId','==',profile.uid)));
+      const activeBookings=bookingSnapshot.docs.map(snapshot=>snapshot.data()).filter(booking=>(
+        ['PENDING','APPROVED','CONFIRMED'].includes(booking.status)
+      ));
+      await runTransaction(db,async transaction=>{
+        const profileSnapshot=await transaction.get(teacherRef);
+        const currentAvailability=normalizeAvailability(profileSnapshot.data()?.availability);
+        const removedSlots=currentAvailability.flatMap(entry=>entry.slots
+          .filter(slot=>!nextAvailability.some(next=>next.date===entry.date&&next.slots.includes(slot)))
+          .map(slot=>({date:entry.date,time:slot})));
+        const reservationRefs=removedSlots.map(slot=>doc(
+          db,'teacherProfiles',profile.uid,'reservations',`${slot.date}_${slot.time.replace(':','-')}`,
+        ));
+        const reservationSnapshots=await Promise.all(reservationRefs.map(reservationRef=>transaction.get(reservationRef)));
+        if(removedSlots.some(slot=>activeBookings.some(booking=>(
+          booking.date===slot.date&&normalizeTime(booking.time)===slot.time
+        )))){
+          throw new Error('Availability cannot be removed or changed while an active booking uses that slot.');
+        }
+        if(reservationSnapshots.some(snapshot=>snapshot.exists())){
+          throw new Error('A slot reservation changed while saving. Refresh the availability list and try again.');
+        }
+        transaction.set(teacherRef,{uid:profile.uid,availability:nextAvailability,updatedAt:serverTimestamp()},{merge:true});
+      });
+      setAvailability(nextAvailability);
+      setToast('Availability saved.');
+    }catch(error){setToast(friendlyAuthError(error));}
+    finally{setSaving(false);}
+  };
   const content={
     dashboard:<><PageTitle title="Teacher Dashboard" subtitle={`Welcome, ${profile?.fullName || 'Teacher'}. Manage requests and grow your teaching impact.`}/>{dataError&&<p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p>}{loading?<Loader/>:<><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><StatCard label="Total bookings" value={bookings.length} icon={CalendarDays}/><StatCard label="Pending" value={bookings.filter(b=>b.status==='PENDING').length} icon={Clock3}/><StatCard label="Approved" value={bookings.filter(b=>b.status==='APPROVED'||b.status==='CONFIRMED').length} icon={CheckCircle2} tone="green"/><StatCard label="Earnings" value={rupees(bookings.filter(b=>b.paymentStatus==='PAID').reduce((n,b)=>n+Number(b.fee||0),0))} icon={Wallet} tone="green"/></div>{bookings.length===0&&<div className="mt-6 rounded-xl border border-dashed border-[#D8CFC1] bg-white py-10 text-center text-sm text-[#817970]">No booking requests yet. Add your skills and availability to get discovered.</div>}</>}</>,
     profile:<><PageTitle title="My Profile" subtitle="Keep your professional information up to date."/><div className="rounded-xl border border-[#E5DDD0] bg-white p-6"><div className="grid gap-4 sm:grid-cols-2"><div><label className="text-sm font-semibold">Professional headline</label><input value={profileForm.headline} onChange={e=>setProfileForm({...profileForm,headline:e.target.value})} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><div><label className="text-sm font-semibold">Experience</label><input value={profileForm.experience} onChange={e=>setProfileForm({...profileForm,experience:e.target.value})} placeholder="e.g. 6 years" className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><div><label className="text-sm font-semibold">Education</label><input value={profileForm.education} onChange={e=>setProfileForm({...profileForm,education:e.target.value})} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><div><label className="text-sm font-semibold">Hourly fee (₹)</label><input type="number" value={profileForm.fee} onChange={e=>setProfileForm({...profileForm,fee:e.target.value})} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><div className="sm:col-span-2"><label className="text-sm font-semibold">Skills (comma separated)</label><input value={profileForm.skills} onChange={e=>setProfileForm({...profileForm,skills:e.target.value})} placeholder="Python, Java, UI/UX" className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><div className="sm:col-span-2"><label className="text-sm font-semibold">About me</label><textarea value={profileForm.about} onChange={e=>setProfileForm({...profileForm,about:e.target.value})} rows={4} className="mt-2 w-full rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div></div><button onClick={saveProfile} className="mt-5 rounded-lg bg-[#A63D40] px-5 py-3 text-sm font-bold text-white">Save profile</button></div></>,
-    skills:<><PageTitle title="My Skills" subtitle="Add the subjects you can teach."/><div className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="grid gap-3 sm:grid-cols-[1fr_1fr_120px]"><input placeholder="Skill name" value={newSkill.name} onChange={e=>setNewSkill({...newSkill,name:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/><input placeholder="Short description" value={newSkill.description} onChange={e=>setNewSkill({...newSkill,description:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/><input type="number" placeholder="Fee" value={newSkill.fee} onChange={e=>setNewSkill({...newSkill,fee:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><button onClick={()=>{if(newSkill.name){setSkills([...skills,newSkill]);setNewSkill({name:'',description:'',fee:''});}}} className="mt-4 flex items-center gap-2 rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white"><Plus size={16}/>Add skill</button></div>{skills.length?<div className="mt-5 grid gap-3 md:grid-cols-2">{skills.map((s,i)=><div key={i} className="flex justify-between rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{s.name}</p><p className="mt-1 text-sm text-[#817970]">{s.description}</p><p className="mt-2 text-sm font-bold">{rupees(s.fee)}</p></div><button onClick={()=>setSkills(skills.filter((_,n)=>n!==i))}><Trash2 size={18} className="text-[#A63D40]"/></button></div>)}</div>:<p className="mt-5 text-sm text-[#817970]">No skills added yet.</p>}</>,
-    availability:<><PageTitle title="Availability" subtitle="Manage dates and time slots."/><div className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap gap-3"><input type="date" min={new Date().toISOString().slice(0,10)} value={date} onChange={e=>setDate(e.target.value)} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/><select value={time} onChange={e=>setTime(e.target.value)} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"><option value="">Select time</option><option>09:00 AM</option><option>11:00 AM</option><option>02:00 PM</option><option>05:00 PM</option></select><button onClick={()=>{if(date&&time&&!availability.some(a=>a.date===date&&a.time===time)){setAvailability([...availability,{date,time}]);}}} className="rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Add slot</button></div></div><div className="mt-5 grid gap-3 md:grid-cols-2">{availability.map((a,i)=><div key={i} className="flex items-center justify-between rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{formatDate(a.date)}</p><p className="mt-1 text-sm text-[#817970]">{a.time}</p></div><button onClick={()=>setAvailability(availability.filter((_,n)=>n!==i))}><Trash2 size={18} className="text-[#A63D40]"/></button></div>)}</div></>,
-    requests:<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><div className="grid gap-3">{bookings.length?bookings.map(b=><div key={b.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap justify-between gap-3"><div><h3 className="font-bold">{b.learnerName}</h3><p className="text-sm text-[#817970]">{b.learnerEmail || 'Learner'} · {b.skill}</p></div><Status value={b.status}/></div><p className="mt-4 text-sm"><span className="text-[#817970]">Requested:</span> {formatDate(b.date)} · {b.time}</p><p className="mt-2 text-sm text-[#756F68]">{b.message || 'No message.'}</p>{b.status==='PENDING'&&<div className="mt-4 flex gap-2"><button onClick={()=>updateStatus(b,'APPROVED')} className="rounded-lg bg-[#527061] px-4 py-2 text-sm font-bold text-white">Approve</button><button onClick={()=>updateStatus(b,'REJECTED')} className="rounded-lg border border-[#DDD4C6] px-4 py-2 text-sm font-bold">Reject</button></div>}</div>):<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No booking requests yet.</div>}</div></>,
-    sessions:<><PageTitle title="My Sessions" subtitle="Approved and completed sessions."/><div className="grid gap-3">{bookings.filter(b=>['APPROVED','CONFIRMED','COMPLETED'].includes(b.status)).length?bookings.filter(b=>['APPROVED','CONFIRMED','COMPLETED'].includes(b.status)).map(b=><div key={b.id} className="flex items-center justify-between rounded-xl border border-[#E5DDD0] bg-white p-5"><div><p className="font-bold">{b.learnerName}</p><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {b.time}</p></div><Status value={b.status}/></div>):<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No sessions to show yet.</div>}</div></>,
+    skills:<><PageTitle title="My Skills" subtitle="Add the subjects you can teach."/><div className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="grid gap-3 sm:grid-cols-[1fr_1fr_120px]"><input placeholder="Skill name" value={newSkill.name} onChange={e=>setNewSkill({...newSkill,name:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/><input placeholder="Short description" value={newSkill.description} onChange={e=>setNewSkill({...newSkill,description:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/><input type="number" min="0" placeholder="Hourly fee" value={newSkill.fee} onChange={e=>setNewSkill({...newSkill,fee:e.target.value})} className="rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><button onClick={addSkill} disabled={saving} className="mt-4 flex items-center gap-2 rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"><Plus size={16}/>Add skill</button></div>{skills.length?<div className="mt-5 grid gap-3 md:grid-cols-2">{skills.map((skill)=><div key={skill.name} className="flex justify-between rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{skill.name}</p><p className="mt-1 text-sm text-[#817970]">{skill.description||'No description added.'}</p><p className="mt-2 text-sm font-bold">{Number.isFinite(skill.fee)?rupees(skill.fee):'Fee unavailable'} / hour</p></div><button disabled={saving} onClick={()=>saveSkills(skills.filter(item=>item.name!==skill.name))} aria-label={`Remove ${skill.name}`}><Trash2 size={18} className="text-[#A63D40]"/></button></div>)}</div>:<p className="mt-5 text-sm text-[#817970]">No skills added yet.</p>}</>,
+    availability:<><PageTitle title="Availability" subtitle="Add any time of day; suggested times are optional."/><div className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap items-end gap-3"><div><label className="text-sm font-semibold">Available date</label><input type="date" min={new Date().toISOString().slice(0,10)} value={date} onChange={event=>setDate(event.target.value)} className="mt-2 block rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><button onClick={addAvailabilityDate} className="rounded-lg border border-[#DDD4C6] px-4 py-2.5 text-sm font-bold">Add date</button></div><div className="mt-5"><p className="text-sm font-semibold">Convenient suggestions (optional)</p><div className="mt-2 flex flex-wrap gap-2">{DEFAULT_TIME_SUGGESTIONS.map(slot=><button key={slot} onClick={()=>addAvailabilitySlot(slot)} className="rounded-full border border-[#DDD4C6] px-3 py-1.5 text-sm hover:border-[#A63D40]">{formatTime(slot)}</button>)}</div></div><div className="mt-5 flex flex-wrap items-end gap-3"><div><label className="text-sm font-semibold">Choose any custom time</label><input type="time" value={time} onChange={event=>setTime(event.target.value)} className="mt-2 block rounded-lg border border-[#DDD4C6] px-3 py-2.5"/></div><button onClick={()=>addAvailabilitySlot(time)} className="rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Add custom slot</button></div></div><div className="mt-5 space-y-3">{availability.length?availability.map(entry=>{const dateHasBookings=entry.slots.some(slot=>isReserved(entry.date,slot));return <section key={entry.date} className="rounded-xl border border-[#E5DDD0] bg-white p-4"><div className="flex flex-wrap items-end justify-between gap-3"><div><label className="text-xs font-semibold text-[#817970]">Availability date</label><input type="date" min={new Date().toISOString().slice(0,10)} value={entry.date} disabled={dateHasBookings} onChange={event=>updateAvailabilityDate(entry.date,event.target.value)} className="mt-1 block rounded-lg border border-[#DDD4C6] px-3 py-2 disabled:bg-[#F8F5EF]"/></div><button onClick={()=>removeAvailabilityDate(entry.date)} disabled={dateHasBookings} className="rounded-lg px-3 py-2 text-sm font-semibold text-[#A63D40] disabled:opacity-40">Delete date</button></div><div className="mt-4 space-y-2">{entry.slots.length?entry.slots.map(slot=>{const reserved=isReserved(entry.date,slot);return <div key={slot} className="flex flex-wrap items-center gap-3 rounded-lg bg-[#F8F5EF] p-3"><div className="min-w-28 text-sm font-semibold">{formatTime(slot)}</div><input aria-label={`Edit ${formatTime(slot)} time`} type="time" value={slot} disabled={reserved} onChange={event=>updateAvailabilitySlot(entry.date,slot,event.target.value)} className="rounded-lg border border-[#DDD4C6] px-3 py-2 disabled:opacity-50"/>{reserved&&<span className="text-xs text-[#817970]">Reserved by an active booking</span>}<button onClick={()=>removeAvailabilitySlot(entry.date,slot)} disabled={reserved} className="ml-auto p-2 disabled:opacity-40" aria-label={`Remove ${formatTime(slot)}`}><Trash2 size={18} className="text-[#A63D40]"/></button></div>}):<p className="text-sm text-[#817970]">No time slots added yet.</p>}</div></section>}):<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-10 text-center text-sm text-[#817970]">No availability dates added yet.</div>}</div><button onClick={saveAvailability} disabled={saving} className="mt-5 rounded-lg bg-[#A63D40] px-5 py-3 text-sm font-bold text-white disabled:opacity-50">{saving?'Saving...':'Save availability'}</button></>,
+    requests:<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><div className="grid gap-3">{bookings.length?bookings.map(b=><div key={b.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap justify-between gap-3"><div><h3 className="font-bold">{b.learnerName}</h3><p className="text-sm text-[#817970]">{b.learnerEmail || 'Learner'} · {b.skill}</p></div><Status value={b.status}/></div><p className="mt-4 text-sm"><span className="text-[#817970]">Requested:</span> {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p><p className="mt-2 text-sm text-[#756F68]">{b.message || 'No message.'}</p>{b.status==='PENDING'&&<div className="mt-4 flex gap-2"><button onClick={()=>updateStatus(b,'APPROVED')} className="rounded-lg bg-[#527061] px-4 py-2 text-sm font-bold text-white">Approve</button><button onClick={()=>updateStatus(b,'REJECTED')} className="rounded-lg border border-[#DDD4C6] px-4 py-2 text-sm font-bold">Reject</button></div>}</div>):<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No booking requests yet.</div>}</div></>,
+    sessions:<><PageTitle title="My Sessions" subtitle="Approved and completed sessions."/><div className="grid gap-3">{bookings.filter(b=>['APPROVED','CONFIRMED','COMPLETED'].includes(b.status)).length?bookings.filter(b=>['APPROVED','CONFIRMED','COMPLETED'].includes(b.status)).map(b=><div key={b.id} className="flex items-center justify-between rounded-xl border border-[#E5DDD0] bg-white p-5"><div><p className="font-bold">{b.learnerName}</p><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p></div><Status value={b.status}/></div>):<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No sessions to show yet.</div>}</div></>,
   };
-  return <Sidebar role="teacher" active={page}>{toast&&<div className="mb-4 rounded-lg bg-[#EDF5EF] px-4 py-3 text-sm font-semibold text-[#4D735B]">{toast}</div>}{page==='requests'&&loading?<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><Loader/>{dataError&&<p role="alert" className="mt-3 text-sm text-[#8E3538]">{dataError}</p>}</>:page==='requests'&&dataError?<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><p role="alert" className="rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p></>:content[page]||content.dashboard}</Sidebar>;
+  return <Sidebar role="teacher" active={page}>{toast&&<div className="mb-4 rounded-lg bg-[#EDF5EF] px-4 py-3 text-sm font-semibold text-[#4D735B]">{toast}</div>}{dataError&&!['dashboard','requests'].includes(page)&&<p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p>}{loading&&['profile','skills','availability'].includes(page)?<><PageTitle title={page==='profile'?'My Profile':page==='skills'?'My Skills':'Availability'} subtitle="Loading your teacher profile."/><Loader/></>:page==='requests'&&loading?<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><Loader/>{dataError&&<p role="alert" className="mt-3 text-sm text-[#8E3538]">{dataError}</p>}</>:page==='requests'&&dataError?<><PageTitle title="Booking Requests" subtitle="Approve or reject learner requests."/><p role="alert" className="rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p></>:content[page]||content.dashboard}</Sidebar>;
 }
 
 function AlumniDashboard({ profile, page='dashboard' }) {
@@ -509,10 +771,12 @@ function AppRoutes() {
     <Route path="/login" element={<AuthPage mode="login" profile={userProfile} />} />
     <Route path="/register/:role" element={<AuthPage mode="register" profile={userProfile} />} />
     <Route path="/account-recovery" element={<AccountRecovery />} />
-    <Route path="/explore" element={<ProtectedRoute allowedRoles={['learner']}><ExploreSkills profile={userProfile} /></ProtectedRoute>} />
+    <Route path="/explore" element={<Navigate to="/learner/explore" replace />} />
+    <Route path="/learner/explore" element={<ProtectedRoute allowedRoles={['learner']}><ExploreSkills profile={userProfile} /></ProtectedRoute>} />
     {['dashboard','bookings','classes','profile'].map((page) => <Route key={page} path={`/learner/${page}`} element={<ProtectedRoute allowedRoles={['learner']}><LearnerDashboard profile={userProfile} page={page} /></ProtectedRoute>} />)}
     <Route path="/learner" element={<ProtectedRoute allowedRoles={['learner']}><LearnerDashboard profile={userProfile} /></ProtectedRoute>} />
     {['dashboard','profile','skills','availability','requests','sessions'].map((page) => <Route key={page} path={`/teacher/${page}`} element={<ProtectedRoute allowedRoles={['teacher']}><TeacherDashboard profile={userProfile} page={page} /></ProtectedRoute>} />)}
+    <Route path="/teacher/bookings" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherDashboard profile={userProfile} page="requests" /></ProtectedRoute>} />
     <Route path="/teacher" element={<ProtectedRoute allowedRoles={['teacher']}><TeacherDashboard profile={userProfile} /></ProtectedRoute>} />
     {['dashboard','profile','create','classes','enrollments'].map((page) => <Route key={page} path={`/alumni/${page}`} element={<ProtectedRoute allowedRoles={['alumni']}><AlumniDashboard profile={userProfile} page={page} /></ProtectedRoute>} />)}
     <Route path="/alumni" element={<ProtectedRoute allowedRoles={['alumni']}><AlumniDashboard profile={userProfile} /></ProtectedRoute>} />
