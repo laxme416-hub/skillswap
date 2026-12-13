@@ -7,7 +7,7 @@ import {
 import {
   ArrowRight, BookOpen, CalendarDays, CheckCircle2, ChevronRight, CircleUserRound,
   GraduationCap, LayoutDashboard, LogOut, Menu, Search, Users, X, Wallet,
-  Clock3, Star, Award, Trash2, Plus, Bell, UserRound,
+  Clock3, Star, Award, Trash2, Plus, Bell, UserRound, Sparkles,
 } from 'lucide-react';
 import { db } from './firebase/config';
 import ProtectedRoute, { RouteLoadingScreen } from './components/ProtectedRoute';
@@ -23,6 +23,11 @@ import {
   subscribeToTeacherReservations,
 } from './services/firestoreService';
 import { createClassEnrollment } from './services/enrollmentService';
+import { loadAiDiscoveryData } from './services/aiDiscoveryService';
+import LearnerAiAssistant from './components/LearnerAiAssistant';
+import {
+  analyzeLearningGoal, matchAlumniClasses, matchTeachers, recommendSkills,
+} from './utils/aiRecommendation';
 
 function cx(...classes) { return classes.filter(Boolean).join(' '); }
 function formatDate(value) {
@@ -278,7 +283,7 @@ function Sidebar({ role, active, children }) {
   const { logout, isLoggingOut } = useAuth();
   const [open, setOpen] = useState(false);
   const items = role === 'learner'
-    ? [['dashboard','Dashboard',LayoutDashboard],['explore','Explore Skills',Search],['bookings','My Bookings',CalendarDays],['classes','My Classes',BookOpen],['profile','Profile',UserRound]]
+    ? [['dashboard','Dashboard',LayoutDashboard],['explore','Explore Skills',Search],['ai-assistant','AI Assistant',Sparkles],['bookings','My Bookings',CalendarDays],['classes','My Classes',BookOpen],['profile','Profile',UserRound]]
     : role === 'teacher'
       ? [['dashboard','Dashboard',LayoutDashboard],['profile','My Profile',UserRound],['skills','My Skills',Award],['availability','Availability',CalendarDays],['requests','Booking Requests',Bell],['sessions','My Sessions',CheckCircle2]]
       : [['dashboard','Dashboard',LayoutDashboard],['profile','My Profile',UserRound],['create','Create Classes',Plus],['classes','My Classes',BookOpen],['enrollments','Student Enrollments',Users]];
@@ -289,7 +294,7 @@ function Sidebar({ role, active, children }) {
   const nav = <div className="flex h-full flex-col">
     <div className="border-b border-[#EEE7DB] px-5 py-5"><Logo /></div>
     <nav className="soft-scroll flex-1 space-y-1 overflow-y-auto px-3 py-5">
-      {items.map(([key,label,Icon]) => <button key={key} onClick={() => { navigate(role === 'learner' && key === 'explore' ? '/learner/explore' : role === 'teacher' && key === 'requests' ? '/teacher/bookings' : `/${role}/${key}`); setOpen(false); }} className={cx('flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold', active === key ? 'bg-[#F1E7E4] text-[#A63D40]' : 'text-[#716B65] hover:bg-[#F5F1E9]')}><Icon size={18} />{label}</button>)}
+      {items.map(([key,label,Icon]) => <button key={key} onClick={() => { navigate(role === 'learner' && key === 'explore' ? '/learner/explore' : role === 'learner' && key === 'ai-assistant' ? '/learner/ai-assistant' : role === 'teacher' && key === 'requests' ? '/teacher/bookings' : `/${role}/${key}`); setOpen(false); }} className={cx('flex w-full items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold', active === key ? 'bg-[#F1E7E4] text-[#A63D40]' : 'text-[#716B65] hover:bg-[#F5F1E9]')}><Icon size={18} />{label}</button>)}
     </nav>
     <button onClick={handleLogout} disabled={isLoggingOut} className="m-3 flex items-center gap-3 rounded-lg px-3 py-3 text-sm font-semibold text-[#716B65] hover:bg-[#F5F1E9] disabled:opacity-60"><LogOut size={18} />{isLoggingOut ? 'Logging out...' : 'Logout'}</button>
   </div>;
@@ -371,7 +376,18 @@ function ExploreSkills({ profile }) {
             availability: normalizeAvailability(teacherData.availability),
           };
         }));
-        if (active) setTeachers(teacherProfiles);
+        if (active) {
+          setTeachers(teacherProfiles);
+          const params = new URLSearchParams(window.location.search);
+          const teacherId = params.get('teacher');
+          const teacher = teacherProfiles.find((item) => item.uid === teacherId);
+          if (teacher?.fullName && teacher.skills.length > 0) {
+            const requestedSkill = params.get('skill');
+            const skill = teacher.skills.find((item) => item.name === requestedSkill) || teacher.skills[0];
+            setBooking({ skill: skill.name, date: '', time: '', message: '' });
+            setSelected(teacher);
+          }
+        }
       })
       .catch((error) => {
         if (active) setLoadError(friendlyAuthError(error));
@@ -541,6 +557,9 @@ function LearnerDashboard({ profile, page='dashboard' }) {
   const [dataError,setDataError] = useState('');
   const [payment,setPayment] = useState(null);
   const [paymentError,setPaymentError] = useState('');
+  const [discovery,setDiscovery] = useState({ teachers: [], classes: [] });
+  const [discoveryLoading,setDiscoveryLoading] = useState(true);
+  const [discoveryError,setDiscoveryError] = useState('');
   const loading = !ready.bookings || !ready.enrollments;
   useEffect(() => {
     if (!profile?.uid) return undefined;
@@ -581,12 +600,38 @@ function LearnerDashboard({ profile, page='dashboard' }) {
       unsubscribeEnrollments();
     };
   }, [profile?.uid]);
+  useEffect(() => {
+    if (page !== 'dashboard') return undefined;
+    let active = true;
+    loadAiDiscoveryData()
+      .then((data) => {
+        if (active) setDiscovery(data);
+      })
+      .catch((error) => {
+        if (active) setDiscoveryError(friendlyAuthError(error));
+      })
+      .finally(() => {
+        if (active) setDiscoveryLoading(false);
+      });
+    return () => { active = false; };
+  }, [page]);
   const total = bookings.length;
   const pending = bookings.filter(b=>b.status==='PENDING').length;
   const approved = bookings.filter(b=>['APPROVED','CONFIRMED'].includes(b.status)).length;
   const completed = bookings.filter(b=>b.status==='COMPLETED').length;
   const upcoming = bookings.filter((b) => ['APPROVED', 'CONFIRMED'].includes(b.status)
     && typeof b.date === 'string' && b.date >= new Date().toISOString().slice(0, 10)).length;
+  const learnerSkills = [
+    ...(Array.isArray(profile?.currentSkills) ? profile.currentSkills : []),
+    ...(Array.isArray(profile?.skills) ? profile.skills : []),
+  ];
+  const dashboardGoal = profile?.careerGoal || profile?.learningGoal || 'Recommend a skill for a beginner';
+  const dashboardAnalysis = analyzeLearningGoal(dashboardGoal, learnerSkills);
+  const dashboardRecommendations = recommendSkills(dashboardAnalysis, [], 3);
+  const dashboardTeachers = matchTeachers(discovery.teachers, dashboardAnalysis, learnerSkills).slice(0, 2);
+  const dashboardClasses = matchAlumniClasses(discovery.classes, dashboardAnalysis, learnerSkills)
+    .filter((item) => typeof item.date === 'string' && item.date >= new Date().toISOString().slice(0, 10))
+    .slice(0, 2);
   const confirmPayment = async () => {
     setPaymentError('');
     try {
@@ -600,6 +645,24 @@ function LearnerDashboard({ profile, page='dashboard' }) {
     dashboard: <>
       <PageTitle title="Learner Dashboard" subtitle={`Welcome, ${profile?.fullName || 'Learner'}. Here's your learning overview.`} />
       {loading?<Loader/>:<><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><StatCard label="Total bookings" value={total} icon={CalendarDays}/><StatCard label="Pending requests" value={pending} icon={Clock3}/><StatCard label="Approved sessions" value={approved} icon={CheckCircle2} tone="green"/><StatCard label="Completed sessions" value={completed} icon={CheckCircle2} tone="green"/><StatCard label="Upcoming sessions" value={upcoming} icon={CalendarDays} tone="green"/><StatCard label="Enrolled classes" value={enrolled.length} icon={Users} tone="green"/></div>
+      <section className="mt-7 rounded-2xl border border-[#E5DDD0] bg-white p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div><p className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#A63D40]"><Sparkles size={15}/>Skill Swap AI</p><h2 className="mt-2 text-xl font-bold">Recommended For You</h2><p className="mt-1 text-sm text-[#817970]">Skills and live learning opportunities selected from your learning interests.</p></div>
+          <button onClick={()=>navigate('/learner/ai-assistant')} className="rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Explore with AI</button>
+        </div>
+        {discoveryError&&<p role="alert" className="mt-4 rounded-lg bg-[#F8EAEA] px-3 py-2 text-sm text-[#8E3538]">{discoveryError}</p>}
+        {discoveryLoading?<p className="mt-4 text-sm text-[#817970]">Finding relevant teachers and classes…</p>:<>
+          <div className="mt-5 grid gap-5 md:grid-cols-3">
+            <div><h3 className="text-sm font-bold">Recommended skills</h3><div className="mt-2 flex flex-wrap gap-2">{dashboardRecommendations.length?dashboardRecommendations.map((skill)=><span key={skill.name} className="rounded-full bg-[#F5F1E9] px-3 py-1.5 text-xs font-semibold">{skill.name}</span>):<span className="text-xs text-[#817970]">Explore interests to get skill suggestions.</span>}</div></div>
+            <div><h3 className="text-sm font-bold">Matching teachers</h3>{dashboardTeachers.length?<div className="mt-2 space-y-2">{dashboardTeachers.map((teacher)=><p key={teacher.uid} className="text-sm text-[#625D57]"><span className="font-semibold">{teacher.fullName || 'Teacher'}</span> · {teacher.matchedSkill} <span className="text-xs text-[#817970]">({teacher.matchScore}%)</span></p>)}</div>:<p className="mt-2 text-xs text-[#817970]">No matching teacher listings yet.</p>}</div>
+            <div><h3 className="text-sm font-bold">Upcoming alumni classes</h3>{dashboardClasses.length?<div className="mt-2 space-y-2">{dashboardClasses.map((item)=><p key={item.classId} className="text-sm text-[#625D57]"><span className="font-semibold">{item.title || item.skill}</span> · {formatDate(item.date)}</p>)}</div>:<p className="mt-2 text-xs text-[#817970]">No upcoming matching published classes.</p>}</div>
+          </div>
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#EEE7DB] pt-4">
+            <p className="text-sm text-[#756F68]">Continue learning{bookings.find((item)=>item.skill)?.skill?`: ${bookings.find((item)=>item.skill).skill}`:enrolled[0]?.classTitle?`: ${enrolled[0].classTitle}`:': discover a new skill path'}</p>
+            <button onClick={()=>navigate('/learner/ai-assistant')} className="inline-flex items-center gap-1 text-sm font-bold text-[#A63D40]">Ask your assistant <ChevronRight size={16}/></button>
+          </div>
+        </>}
+      </section>
       <section className="mt-7"><div className="mb-4 flex items-center justify-between"><h2 className="text-xl font-bold">Recent bookings</h2><button onClick={()=>navigate('/learner/bookings')} className="text-sm font-bold text-[#A63D40]">View all</button></div>{bookings.length?<div className="grid gap-3">{bookings.slice(0,3).map((b)=><div key={b.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5DDD0] bg-white p-4"><div><p className="font-bold">{b.teacherName}</p><p className="mt-1 text-sm text-[#817970]">{b.skill} · {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p></div><div className="flex items-center gap-3"><Status value={b.status}/>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="rounded-lg bg-[#A63D40] px-3 py-2 text-xs font-bold text-white">Pay Now</button>}</div></div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-10 text-center"><p className="text-sm text-[#817970]">No bookings yet.</p><button onClick={()=>navigate('/learner/explore')} className="mt-3 text-sm font-bold text-[#A63D40]">Explore skills</button></div>}</section></>}
     </>,
     bookings: <><PageTitle title="My Bookings" subtitle="Track your individual teacher sessions." />{loading?<Loader/>:bookings.length?<div className="grid gap-3">{bookings.map((b)=><div key={b.id} className="rounded-xl border border-[#E5DDD0] bg-white p-5"><div className="flex flex-wrap justify-between gap-3"><div><h3 className="font-bold">{b.teacherName || 'Teacher'}</h3><p className="mt-1 text-sm text-[#817970]">{b.skill || 'Skill'} · {formatDate(b.date)} · {formatTime(b.time)||'Time unavailable'}</p></div><Status value={b.status || 'PENDING'}/></div><p className="mt-4 text-sm text-[#756F68]">{b.message || 'No message added.'}</p>{b.status==='APPROVED'&&b.paymentStatus==='UNPAID'&&<button onClick={()=>setPayment(b)} className="mt-4 rounded-lg bg-[#A63D40] px-4 py-2.5 text-sm font-bold text-white">Pay Now</button>}</div>)}</div>:<div className="rounded-xl border border-dashed border-[#D8CFC1] bg-white py-14 text-center text-sm text-[#817970]">No booking requests yet.</div>}</>,
@@ -607,6 +670,35 @@ function LearnerDashboard({ profile, page='dashboard' }) {
     profile: <><PageTitle title="My Profile" subtitle="Personal learner information." /><div className="rounded-xl border border-[#E5DDD0] bg-white p-6"><div className="flex items-center gap-4"><span className="grid h-16 w-16 place-items-center rounded-full bg-[#F1E7E4] text-xl font-bold text-[#A63D40]">{getInitials(profile?.fullName)}</span><div><h2 className="text-xl font-bold">{profile?.fullName}</h2><p className="text-sm text-[#817970]">{profile?.email}</p></div></div><div className="mt-6 grid gap-4 sm:grid-cols-2"><div><p className="text-xs text-[#817970]">Role</p><p className="mt-1 font-semibold capitalize">{profile?.role}</p></div><div><p className="text-xs text-[#817970]">Enrolled classes</p><p className="mt-1 font-semibold">{enrolled.length}</p></div></div></div></>,
   };
   return <Sidebar role="learner" active={page}>{dataError&&<p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-4 py-3 text-sm text-[#8E3538]">{dataError}</p>}{content[page] || content.dashboard}{payment&&<Modal title="Dummy payment confirmation" onClose={()=>{setPayment(null);setPaymentError('');}}><div className="text-center"><span className="mx-auto grid h-14 w-14 place-items-center rounded-full bg-[#EDF3EF] text-[#527061]"><Wallet/></span><h3 className="mt-4 text-xl font-bold">{payment.teacherName || 'Teacher'}</h3><p className="mt-2 text-sm text-[#817970]">{payment.skill || 'Session'} · {formatDate(payment.date)}</p><div className="my-5 rounded-lg bg-[#F6F2EA] p-4"><p className="text-sm text-[#817970]">Amount due</p><p className="mt-1 text-2xl font-bold">{rupees(payment.fee)}</p></div>{paymentError&&<p role="alert" className="mb-4 rounded-lg bg-[#F8EAEA] px-3 py-2 text-sm text-[#8E3538]">{paymentError}</p>}<button onClick={confirmPayment} className="w-full rounded-lg bg-[#A63D40] py-3 font-bold text-white">Confirm Payment</button></div></Modal>}</Sidebar>;
+}
+
+function LearnerAiAssistantPage({ profile }) {
+  const [discovery, setDiscovery] = useState({ teachers: [], classes: [] });
+  const [loading, setLoading] = useState(true);
+  const [dataError, setDataError] = useState('');
+  useEffect(() => {
+    let active = true;
+    loadAiDiscoveryData()
+      .then((data) => {
+        if (active) setDiscovery(data);
+      })
+      .catch((error) => {
+        if (active) setDataError(friendlyAuthError(error));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+  return <Sidebar role="learner" active="ai-assistant">
+    <LearnerAiAssistant
+      profile={profile}
+      teachers={discovery.teachers}
+      classes={discovery.classes}
+      loading={loading}
+      dataError={dataError}
+    />
+  </Sidebar>;
 }
 
 function TeacherDashboard({ profile, page='dashboard' }) {
@@ -900,6 +992,7 @@ function AppRoutes() {
     <Route path="/account-recovery" element={<AccountRecovery />} />
     <Route path="/explore" element={<Navigate to="/learner/explore" replace />} />
     <Route path="/learner/explore" element={<ProtectedRoute allowedRoles={['learner']}><ExploreSkills key={userProfile?.uid} profile={userProfile} /></ProtectedRoute>} />
+    <Route path="/learner/ai-assistant" element={<ProtectedRoute allowedRoles={['learner']}><LearnerAiAssistantPage key={userProfile?.uid} profile={userProfile} /></ProtectedRoute>} />
     {['dashboard','bookings','classes','profile'].map((page) => <Route key={page} path={`/learner/${page}`} element={<ProtectedRoute allowedRoles={['learner']}><LearnerDashboard key={userProfile?.uid} profile={userProfile} page={page} /></ProtectedRoute>} />)}
     <Route path="/learner" element={<ProtectedRoute allowedRoles={['learner']}><LearnerDashboard key={userProfile?.uid} profile={userProfile} /></ProtectedRoute>} />
     {['dashboard','profile','skills','availability','requests','sessions'].map((page) => <Route key={page} path={`/teacher/${page}`} element={<ProtectedRoute allowedRoles={['teacher']}><TeacherDashboard key={userProfile?.uid} profile={userProfile} page={page} /></ProtectedRoute>} />)}
